@@ -1,0 +1,21 @@
+name: Leak check
+
+# 공개 저장소에 키스토어/비밀번호/앱 소스가 올라오면 바로 알려주는 검사입니다.
+# 빌드가 아니며 비밀 값(secrets)을 쓰지 않습니다. 외부인의 PR 에서는 실행하지 않습니다.
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  leak-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Leak check
+        run: bash scripts/leak-check.sh tracked

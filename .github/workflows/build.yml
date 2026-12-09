@@ -1,0 +1,167 @@
+name: Build Mari
+
+# 손으로 실행(workflow_dispatch)하거나 정해진 시각(schedule)에만 돕니다.
+# push / pull_request 로는 돌지 않으므로 외부인의 PR 로 빌드가 실행되지 않습니다.
+on:
+  workflow_dispatch:
+  schedule:
+    # 매일 새벽 3시(한국 시간). 비공개 저장소에 새 커밋이 없으면 빌드를 건너뜁니다.
+    - cron: "0 18 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mari-build
+  cancel-in-progress: false
+
+env:
+  PRIVATE_REPO: tlsgusdlf33/0A-3
+  PACKAGE_NAME: com.hulkmacaron.mari
+
+jobs:
+  build:
+    if: github.repository_owner == 'tlsgusdlf33' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout public repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Leak check (before build)
+        run: bash scripts/leak-check.sh tracked
+
+      - name: Check OA3_TOKEN
+        env:
+          OA3_TOKEN: ${{ secrets.OA3_TOKEN }}
+        run: |
+          if [ -z "$OA3_TOKEN" ]; then
+            echo "::error::OA3_TOKEN 시크릿이 없습니다. 공개 저장소 Settings > Secrets and variables > Actions 에 등록하세요."
+            exit 1
+          fi
+
+      - name: Checkout private repo (code + signing key)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          token: ${{ secrets.OA3_TOKEN }}
+          path: private
+          persist-credentials: false
+
+      - name: Mask secrets in logs
+        run: |
+          if [ -f private/signing/keystore.properties ]; then
+            while IFS='=' read -r k v; do
+              case "$k" in
+                *assword) [ -n "$v" ] && echo "::add-mask::$v" ;;
+              esac
+            done < private/signing/keystore.properties
+          fi
+
+      - name: Decide whether to build
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.OA3_TOKEN }}
+        run: |
+          SHA=$(git -C private rev-parse HEAD)
+          echo "PRIVATE_SHA=$SHA" >> "$GITHUB_ENV"
+          SKIP=false
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            LAST_BODY=$(gh release view --repo "$PRIVATE_REPO" --json body -q .body 2>/dev/null || true)
+            if echo "$LAST_BODY" | grep -q "$SHA"; then
+              SKIP=true
+              echo "마지막 빌드 이후 비공개 저장소에 변경이 없어 빌드를 건너뜁니다."
+            fi
+          fi
+          echo "SKIP=$SKIP" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        if: env.SKIP != 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK platform
+        if: env.SKIP != 'true'
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+
+      - name: Set up Gradle
+        if: env.SKIP != 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build APK and AAB
+        if: env.SKIP != 'true'
+        working-directory: private
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+        run: gradle --no-daemon --stacktrace :app:assembleRelease :app:bundleRelease
+
+      - name: Collect build outputs
+        if: env.SKIP != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp private/app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/out/Mari-build${{ github.run_number }}.apk"
+          cp private/app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/out/Mari-build${{ github.run_number }}.aab"
+          ls -la "$RUNNER_TEMP/out"
+
+      # 만든 APK/AAB 는 공개 저장소(아티팩트 포함)에 남기지 않고 비공개 저장소 릴리즈로만 보냅니다.
+      - name: Publish to private repo release and delete old releases
+        if: env.SKIP != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.OA3_TOKEN }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          gh release delete "$TAG" --repo "$PRIVATE_REPO" --cleanup-tag -y 2>/dev/null || true
+          gh release create "$TAG" \
+            "$RUNNER_TEMP/out/Mari-build${{ github.run_number }}.apk" \
+            "$RUNNER_TEMP/out/Mari-build${{ github.run_number }}.aab" \
+            --repo "$PRIVATE_REPO" \
+            --target "$PRIVATE_SHA" \
+            --title "Mari build ${{ github.run_number }}" \
+            --notes "source: $PRIVATE_SHA"
+          # 최신 릴리즈를 뺀 구버전 릴리즈(와 태그)를 모두 삭제
+          gh release list --repo "$PRIVATE_REPO" --limit 200 --json tagName -q '.[].tagName' \
+            | grep -v -x "$TAG" \
+            | while read -r OLD; do
+                [ -n "$OLD" ] && gh release delete "$OLD" --repo "$PRIVATE_REPO" --cleanup-tag -y
+              done || true
+
+      # 저장소 변수 PLAY_TRACKS 에 internal, production 을 적으면 구글 플레이에 자동 업로드합니다.
+      # (비어 있으면 업로드하지 않습니다. docs/04 매뉴얼 참고)
+      - name: Upload to Google Play (internal testing)
+        if: env.SKIP != 'true' && contains(vars.PLAY_TRACKS, 'internal') && hashFiles('private/secrets/play/play.json') != ''
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJson: private/secrets/play/play.json
+          packageName: ${{ env.PACKAGE_NAME }}
+          releaseFiles: ${{ runner.temp }}/out/Mari-build${{ github.run_number }}.aab
+          track: internal
+          status: completed
+          inAppUpdatePriority: 5
+
+      - name: Upload to Google Play (production)
+        if: env.SKIP != 'true' && contains(vars.PLAY_TRACKS, 'production') && hashFiles('private/secrets/play/play.json') != ''
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJson: private/secrets/play/play.json
+          packageName: ${{ env.PACKAGE_NAME }}
+          releaseFiles: ${{ runner.temp }}/out/Mari-build${{ github.run_number }}.aab
+          track: production
+          status: completed
+          inAppUpdatePriority: 5
+
+      - name: Leak check (after build)
+        if: always()
+        run: bash scripts/leak-check.sh workspace
+
+      - name: Clean up
+        if: always()
+        run: rm -rf private "$RUNNER_TEMP/out"
