@@ -1,0 +1,72 @@
+name: Deploy Mari Server
+
+# 손으로 실행(workflow_dispatch)할 때만 돕니다. 외부 PR 로는 실행되지 않습니다.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mari-worker-deploy
+  cancel-in-progress: false
+
+env:
+  PRIVATE_REPO: tlsgusdlf33/0A-3
+
+jobs:
+  deploy:
+    if: github.repository_owner == 'tlsgusdlf33' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout public repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Leak check
+        run: bash scripts/leak-check.sh tracked
+
+      - name: Check secrets
+        env:
+          OA3_TOKEN: ${{ secrets.OA3_TOKEN }}
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FB_SA: ${{ secrets.FIREBASE_SA }}
+        run: |
+          for n in OA3_TOKEN CF_TOKEN CF_ACCOUNT FB_SA; do
+            if [ -z "${!n}" ]; then
+              echo "::error::필요한 시크릿이 비어 있습니다: $n (공개 저장소 Settings > Secrets and variables > Actions 확인)"
+              exit 1
+            fi
+          done
+
+      - name: Checkout private repo (server code)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          token: ${{ secrets.OA3_TOKEN }}
+          path: private
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Test server logic
+        working-directory: private/worker
+        run: node test/logic.test.mjs
+
+      - name: Deploy to Cloudflare Workers
+        working-directory: private/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+        run: |
+          npx --yes wrangler@3.99.0 deploy
+          printf '%s' "$FIREBASE_SA" | npx --yes wrangler@3.99.0 secret put FIREBASE_SA
+
+      - name: Leak check (after)
+        run: bash scripts/leak-check.sh workspace
